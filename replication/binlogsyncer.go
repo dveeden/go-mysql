@@ -55,14 +55,21 @@ type BinlogSyncerConfig struct {
 	// If not nil, use the provided tls.Config to connect to the database using TLS/SSL.
 	TLSConfig *tls.Config `json:"-"`
 
-	// Use replication.Time structure for timestamp and datetime.
-	// We will use Local location for timestamp and UTC location for datetime.
+	// ParseTime returns TIMESTAMP and DATETIME values as time.Time instead of
+	// string, in the Local location for TIMESTAMP and in UTC for DATETIME.
+	//
+	// Some of these values are still returned as a string: a zero value (with
+	// or without fractional seconds), a DATETIME with a zero month or day or
+	// with a day that does not exist in its month, and a DATETIME before
+	// 1970-01-01 00:00:00, unless the column still has the pre-5.6.4 format
+	// (MYSQL_TYPE_DATETIME). Use a type switch rather than an unchecked
+	// v.(time.Time). See [RowsEvent] for the Go types of all column types.
 	ParseTime bool
 
 	// If ParseTime is false, convert TIMESTAMP into this specified timezone. If
 	// ParseTime is true, this option will have no effect and TIMESTAMP data will
 	// be parsed into the local timezone and a full time.Time struct will be
-	// returned.
+	// returned, except for a zero TIMESTAMP (see ParseTime).
 	//
 	// Note that MySQL TIMESTAMP columns are offset from the machine local
 	// timezone while DATETIME columns are offset from UTC. This is consistent
@@ -196,9 +203,28 @@ type BinlogSyncerConfig struct {
 	FillZeroLogPos bool
 
 	// PayloadDecoderConcurrency is used to control concurrency for decoding TransactionPayloadEvent.
+	// It does not apply to DeferTransactionPayloadDecoding, whose decoders use 1.
 	// Default 0,  this will be set to GOMAXPROCS.
 	// Negative values are invalid and are treated as 0 (GOMAXPROCS).
 	PayloadDecoderConcurrency int
+
+	// DeferTransactionPayloadDecoding leaves the events in a
+	// TransactionPayloadEvent (binlog_transaction_compression) compressed:
+	// Events stays empty, and TransactionPayloadEvent.DecodeEvents decodes
+	// them one at a time on the caller's goroutine. A large transaction then
+	// takes a zstd window (see PayloadDecoderMaxWindowSize) and one event of
+	// memory instead of its whole uncompressed size plus all its events, and
+	// a caller can check UncompressedSize before it decodes anything.
+	// RowsEventDecodeFunc and TableMapOptionalMetaDecodeFunc must then be
+	// safe for concurrent use. Default false: events are decoded into
+	// Events.
+	DeferTransactionPayloadDecoding bool
+
+	// PayloadDecoderMaxWindowSize is the largest zstd window that
+	// TransactionPayloadEvent.DecodeEvents accepts with
+	// DeferTransactionPayloadDecoding. A payload's frame sets its window, and
+	// the decoder holds it in memory. Default 0, zstd's default of 512 MiB.
+	PayloadDecoderMaxWindowSize uint64
 
 	// SynchronousEventHandler is used for synchronous event handling.
 	// This should not be used together with StartBackupWithHandler.
@@ -235,7 +261,20 @@ type BinlogSyncer struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	lastConnectionID uint32
+	// lastConnectionID is the id of the last connection a dump command was
+	// sent on, which Close kills. lastServerIdentity is the identity of its
+	// server, or "" if unknown, and lastServerTime is the time on that server
+	// before the dump (see readServerInfo). connServerIdentity and
+	// connServerTime are the same for c.
+	lastConnectionID   uint32
+	lastServerIdentity string
+	lastServerTime     int64
+	connServerIdentity string
+	connServerTime     int64
+
+	// replicaUUID is sent as @replica_uuid on every connection of this
+	// syncer, so it stays the same across reconnects.
+	replicaUUID string
 
 	retryCount int
 }
@@ -276,6 +315,8 @@ func NewBinlogSyncer(cfg BinlogSyncerConfig) *BinlogSyncer {
 	b.parser.SetRenderJSONAsMySQLText(b.cfg.RenderJSONAsMySQLText)
 	b.parser.SetVerifyChecksum(b.cfg.VerifyChecksum)
 	b.parser.SetPayloadDecoderConcurrency(cfg.PayloadDecoderConcurrency)
+	b.parser.SetDeferTransactionPayloadDecoding(cfg.DeferTransactionPayloadDecoding)
+	b.parser.SetPayloadDecoderMaxWindowSize(cfg.PayloadDecoderMaxWindowSize)
 	b.parser.SetRowsEventDecodeFunc(b.cfg.RowsEventDecodeFunc)
 	b.parser.SetTableMapOptionalMetaDecodeFunc(b.cfg.TableMapOptionalMetaDecodeFunc)
 	b.running = false
@@ -319,14 +360,7 @@ func (b *BinlogSyncer) close() {
 
 	// kill last connection id
 	if b.lastConnectionID > 0 {
-		// Use a new connection to kill the binlog syncer
-		// because calling KILL from the same connection
-		// doesn't actually disconnect it.
-		c, err := b.newConnection(context.Background())
-		if err == nil {
-			b.killConnection(c, b.lastConnectionID)
-			c.Close()
-		}
+		b.killLastConnection()
 	}
 
 	b.wg.Wait()
@@ -381,13 +415,17 @@ func (b *BinlogSyncer) registerSlave() error {
 		}
 	}
 
-	// kill last connection id
-	if b.lastConnectionID > 0 {
-		b.killConnection(b.c, b.lastConnectionID)
+	// Read the identity and time of the server for the kill in Close. If the
+	// server returns an error, Close will not kill this connection. Any other
+	// error means the connection is broken, so the registration fails.
+	b.connServerIdentity, b.connServerTime, err = readServerInfo(b.c)
+	if err != nil {
+		if _, ok := errors.Cause(err).(*mysql.MyError); !ok {
+			return errors.Trace(err)
+		}
+		b.cfg.Logger.Warn("failed to read server identity and time, Close will not kill this connection",
+			slog.Int64("id", int64(b.c.GetConnectionID())), slog.String("error", err.Error()))
 	}
-
-	// save last last connection id for kill
-	b.lastConnectionID = b.c.GetConnectionID()
 
 	// for mysql 5.6+, binlog has a crc32 checksum
 	// before mysql 5.6, this will not work, don't matter.:-)
@@ -430,11 +468,19 @@ func (b *BinlogSyncer) registerSlave() error {
 		}
 	}
 
-	serverUUID, err := uuid.NewUUID()
-	if err != nil {
-		b.cfg.Logger.Error("failed to get new uuid", slog.Any("error", err))
-		return errors.Trace(err)
+	// The previous dump connection, if any, is not killed here: the server
+	// ends it when the new dump starts. MySQL 5.6 and later end an older dump
+	// with the same replica UUID, which is why it stays the same for the life
+	// of the syncer; MySQL 5.5 and MariaDB end one with the same server_id.
+	if b.replicaUUID == "" {
+		u, err := uuid.NewUUID()
+		if err != nil {
+			b.cfg.Logger.Error("failed to get new uuid", slog.Any("error", err))
+			return errors.Trace(err)
+		}
+		b.replicaUUID = u.String()
 	}
+	serverUUID := b.replicaUUID
 	if _, err = b.c.Execute(fmt.Sprintf("SET @slave_uuid = '%s', @replica_uuid = '%s'", serverUUID, serverUUID)); err != nil {
 		b.cfg.Logger.Error(fmt.Sprintf("failed to set @slave_uuid = '%s', @replica_uuid = '%s'", serverUUID, serverUUID), slog.Any("error", err))
 		return errors.Trace(err)
@@ -613,7 +659,7 @@ func (b *BinlogSyncer) writeBinlogDumpCommand(p mysql.Position) error {
 
 	copy(data[pos:], p.Name)
 
-	return b.c.WritePacket(data)
+	return b.writeDumpCommand(data)
 }
 
 func (b *BinlogSyncer) writeBinlogDumpMysqlGTIDCommand(gset mysql.GTIDSet) error {
@@ -649,7 +695,19 @@ func (b *BinlogSyncer) writeBinlogDumpMysqlGTIDCommand(gset mysql.GTIDSet) error
 
 	data = data[0:pos]
 
-	return b.c.WritePacket(data)
+	return b.writeDumpCommand(data)
+}
+
+// writeDumpCommand sends a dump command. From then on, c is the connection
+// that Close kills.
+func (b *BinlogSyncer) writeDumpCommand(data []byte) error {
+	if err := b.c.WritePacket(data); err != nil {
+		return err
+	}
+	b.lastConnectionID = b.c.GetConnectionID()
+	b.lastServerIdentity = b.connServerIdentity
+	b.lastServerTime = b.connServerTime
+	return nil
 }
 
 func (b *BinlogSyncer) writeBinlogDumpMariadbGTIDCommand(gset mysql.GTIDSet) error {
@@ -1070,8 +1128,13 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 	case *TransactionPayloadEvent:
 		// XID/Query decoded from compressed payload need GTID set attached,
 		// same as their uncompressed counterparts above; GTID event precedes
-		// payload uncompressed, so currGset already covers this transaction
+		// payload uncompressed, so currGset already covers this transaction.
+		// A deferred payload keeps the set for DecodeEvents, which may run
+		// after currGset has moved on.
 		if !b.cfg.DiscardGTIDSet {
+			if event.deferred {
+				event.gset = b.getCurrentGtidSet()
+			}
 			for _, inner := range event.Events {
 				switch innerEvent := inner.Event.(type) {
 				case *XIDEvent:
@@ -1164,6 +1227,94 @@ func (b *BinlogSyncer) killConnection(conn *client.Conn, id uint32) {
 		if code := mysql.ErrorCode(err.Error()); code != mysql.ER_NO_SUCH_THREAD {
 			b.cfg.Logger.Error(errors.Trace(err).Error())
 		}
+		return
 	}
 	b.cfg.Logger.Info("kill last connection", slog.Int64("id", int64(id)))
+}
+
+// killLastConnection kills the last dump connection over a new connection,
+// because a KILL on the dump connection itself does not end the dump. After a
+// failover, a VIP or DNS move, or a proxy switching backends, the new
+// connection can reach another server, where the id can belong to an unrelated
+// session, so the KILL is sent only if checkSameServer finds no difference.
+func (b *BinlogSyncer) killLastConnection() {
+	id := slog.Int64("id", int64(b.lastConnectionID))
+	if b.lastServerIdentity == "" {
+		b.cfg.Logger.Warn("skip killing last connection", id,
+			slog.String("reason", "the server of the last connection is unknown"))
+		return
+	}
+	c, err := b.newConnection(context.Background())
+	if err != nil {
+		b.cfg.Logger.Warn("skip killing last connection", id, slog.String("error", err.Error()))
+		return
+	}
+	defer c.Close()
+	reason, err := b.checkSameServer(c)
+	if err != nil {
+		b.cfg.Logger.Warn("skip killing last connection", id, slog.String("error", err.Error()))
+		return
+	}
+	if reason != "" {
+		b.cfg.Logger.Warn("skip killing last connection", id, slog.String("reason", reason))
+		return
+	}
+	b.killConnection(c, b.lastConnectionID)
+}
+
+// checkSameServer checks that conn is on the server that the last dump was
+// started on, and that this server has not restarted since: a restart keeps
+// the identity but starts the connection ids again. It returns the reason if
+// this is not so, or not certain.
+func (b *BinlogSyncer) checkSameServer(conn *client.Conn) (string, error) {
+	// Read the uptime before the time, so that a delay between the two cannot
+	// make started too early.
+	r, err := conn.Execute("SHOW GLOBAL STATUS LIKE 'Uptime'")
+	if err != nil {
+		return "", errors.Trace(err)
+	}
+	uptime, err := r.GetInt(0, 1)
+	if err != nil {
+		return "", errors.Trace(err)
+	}
+	identity, now, err := readServerInfo(conn)
+	if err != nil {
+		return "", errors.Trace(err)
+	}
+	if identity != b.lastServerIdentity {
+		return fmt.Sprintf("the last connection was on %q, this one is on %q", b.lastServerIdentity, identity), nil
+	}
+	if started := now - uptime; started >= b.lastServerTime {
+		return fmt.Sprintf("the server may have restarted: it started at %s, the last connection was registered at %s",
+			time.Unix(started, 0), time.Unix(b.lastServerTime, 0)), nil
+	}
+	return "", nil
+}
+
+// readServerInfo returns the variables that identify the server conn is on, as
+// one string, and the current time on that server, in Unix seconds. The string
+// is empty if the server reports none of them, or no time. server_uuid is set on
+// MySQL 5.6 and later, server_uid on recent MariaDB versions. server_id and
+// hostname are for older servers, and for servers that share a server_uuid, as
+// Aurora instances can.
+func readServerInfo(conn *client.Conn) (string, int64, error) {
+	r, err := conn.Execute("SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid', 'server_id', 'hostname')")
+	if err != nil {
+		return "", 0, errors.Trace(err)
+	}
+	var identity strings.Builder
+	for i := range r.RowNumber() {
+		name, _ := r.GetString(i, 0)
+		value, _ := r.GetString(i, 1)
+		fmt.Fprintf(&identity, "%s=%s ", name, value)
+	}
+	r, err = conn.Execute("SELECT UNIX_TIMESTAMP()")
+	if err != nil {
+		return "", 0, errors.Trace(err)
+	}
+	now, err := r.GetInt(0, 0)
+	if err != nil || now == 0 {
+		return "", 0, nil
+	}
+	return identity.String(), now, nil
 }
